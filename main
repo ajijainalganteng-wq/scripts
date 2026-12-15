@@ -739,13 +739,21 @@ XRAY_SETUP() {
     print_install "Installing Xray Core v26"
 
     local domainSock_dir="/run/xray"
+    local xray_ver="v25.9.5"
     mkdir -p "$domainSock_dir" /etc/xray
     id www-data >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin www-data
     chown www-data:www-data "$domainSock_dir"
 
-    (bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install -u www-data >/dev/null 2>&1) & loading $! "Installing Xray Core"
+    (mkdir -p /usr/local/share/xray && curl -fsSL --retry 3 -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/${xray_ver}/Xray-linux-64.zip" && rm -rf /tmp/xr && unzip -qo /tmp/xray.zip -d /tmp/xr && install -m 755 /tmp/xr/xray /usr/local/bin/xray && cp -f /tmp/xr/geoip.dat /tmp/xr/geosite.dat /usr/local/share/xray/ >/dev/null 2>&1) & loading $! "Installing Xray Core"
+    rm -rf /tmp/xray.zip /tmp/xr
     (wget -q -O /etc/xray/config.json "${GIT_REPO}configure/config.json") & loading $! "Downloading Xray config"
     (wget -q -O /etc/systemd/system/runn.service "${GIT_REPO}configure/runn.service") & loading $! "Downloading runn.service"
+
+    # Pastikan binary Xray benar-benar terpasang
+    if [[ ! -x /usr/local/bin/xray ]]; then
+        print_error "Xray binary failed to install (/usr/local/bin/xray not found)"
+        return 1
+    fi
 
     if [[ ! -f /etc/xray/domain ]]; then
         print_error "Domain file not found at /etc/xray/domain"
@@ -815,7 +823,6 @@ EOF
     print_success "Xray config, service and configs"
 
 }
-
 # ══════════════════════════════════════════════
 #              PASSWORD DEFAULT SETUP
 # ══════════════════════════════════════════════
