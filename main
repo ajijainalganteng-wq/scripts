@@ -627,32 +627,78 @@ SSL_SETUP() {
         return 1
     fi
 
-    domain=$(cat /root/domain)
-
-    webserver_port=$(lsof -i:80 | awk 'NR==2 {print $1}')
-    if [[ -n "$webserver_port" ]]; then
-        print_info "Stopping $webserver_port on port 80..."
-        systemctl stop "$webserver_port" >/dev/null 2>&1
+    # Ambil domain terakhir (file bisa berisi banyak baris karena tee -a), buang spasi
+    domain=$(tail -n1 /root/domain | tr -d '[:space:]')
+    if [[ -z "$domain" ]]; then
+        print_error "Domain is empty!"
+        return 1
     fi
 
-    systemctl stop nginx >/dev/null 2>&1
+    # Pastikan acme.sh terpasang dengan benar (bukan hanya file mentah)
+    if [[ ! -f /root/.acme.sh/account.conf ]]; then
+        (curl -s https://get.acme.sh | sh >/dev/null 2>&1) & loading $! "Installing acme.sh"
+    fi
+
+    # Kosongkan port 80 (haproxy/nginx bisa menyala lagi setelah apt upgrade)
+    _free_port80() {
+        systemctl stop haproxy nginx apache2 >/dev/null 2>&1
+        sleep 1
+        if ss -tln | grep -q ':80 '; then
+            lsof -t -i:80 2>/dev/null | xargs -r kill -9 >/dev/null 2>&1
+            sleep 1
+        fi
+    }
+    _free_port80
+
+    if ss -tln | grep -q ':80 '; then
+        print_error "Port 80 masih dipakai: $(lsof -i:80 2>/dev/null | awk 'NR==2 {print $1}')"
+        echo "Port 80 masih dipakai" > /root/ssl-error.log
+        return 1
+    fi
+
+    # Peringatan jika DNS belum mengarah ke IP server (cek saja, tidak menghentikan)
+    local dns_ip server_ip
+    dns_ip=$(dig +short "$domain" 2>/dev/null | tail -n1)
+    server_ip=$(curl -s ipv4.icanhazip.com)
+    if [[ "$dns_ip" != "$server_ip" ]]; then
+        print_info "DNS $domain ($dns_ip) belum sama dengan IP server ($server_ip)"
+    fi
 
     (/root/.acme.sh/acme.sh --upgrade --auto-upgrade >/dev/null 2>&1) & loading $! "Upgrading acme.sh"
     (/root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1) & loading $! "Setting CA to Let's Encrypt"
 
     print_info "Issuing SSL certificate for ${GOLD}$domain${NC}"
-    /root/.acme.sh/acme.sh --issue -d "$domain" --standalone -k ec-256
-    if [[ $? -ne 0 ]]; then
-        print_error "Failed to obtain SSL certificate from Let's Encrypt"
+    local attempt rc=1
+    for attempt in 1 2 3; do
+        /root/.acme.sh/acme.sh --issue -d "$domain" --standalone -k ec-256 --log /root/acme-install.log
+        rc=$?
+        # rc 0 = sukses, rc 2 = sertifikat masih berlaku (sudah pernah terbit)
+        [[ $rc -eq 0 || $rc -eq 2 ]] && break
+        print_info "Attempt $attempt failed, retrying in 5 seconds..."
+        _free_port80
+        sleep 5
+    done
+    if [[ $rc -ne 0 && $rc -ne 2 ]]; then
+        print_error "Failed to obtain SSL certificate from Let's Encrypt (log: /root/acme-install.log)"
+        tail -n 15 /root/acme-install.log > /root/ssl-error.log 2>/dev/null
         return 1
     fi
 
     (~/.acme.sh/acme.sh --installcert -d "$domain" \
         --fullchainpath /etc/xray/xray.crt \
         --keypath /etc/xray/xray.key \
+        --reloadcmd "cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/hap.pem 2>/dev/null; chmod 600 /etc/haproxy/hap.pem 2>/dev/null; systemctl try-restart xray nginx haproxy >/dev/null 2>&1; true" \
         --ecc >/dev/null 2>&1) & loading $! "Installing certificate to Xray"
 
-    chmod 600 /etc/xray/xray.key /etc/xray/xray.crt
+    # Pastikan file benar-benar ada sebelum lanjut
+    if [[ ! -s /etc/xray/xray.crt || ! -s /etc/xray/xray.key ]]; then
+        print_error "Certificate files missing in /etc/xray"
+        return 1
+    fi
+
+    chown www-data:www-data /etc/xray/xray.crt /etc/xray/xray.key
+    chmod 644 /etc/xray/xray.crt
+    chmod 640 /etc/xray/xray.key
 
     print_success "SSL certificate installed for $domain"
 }
