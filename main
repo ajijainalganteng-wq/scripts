@@ -629,7 +629,7 @@ SSL_SETUP() {
 
     domain=$(cat /root/domain)
 
-    webserver_port=$(lsof -i:80 | awk 'NR==2 {print $1}')
+    webserver_port=$(lsof -i:80 | cut -d' ' -f1 | awk 'NR==2 {print $1}')
     if [[ -n "$webserver_port" ]]; then
         print_info "Stopping $webserver_port on port 80..."
         systemctl stop "$webserver_port" >/dev/null 2>&1
@@ -641,7 +641,7 @@ SSL_SETUP() {
     (/root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1) & loading $! "Setting CA to Let's Encrypt"
 
     print_info "Issuing SSL certificate for ${GOLD}$domain${NC}"
-    /root/.acme.sh/acme.sh --issue -d "$domain" --standalone -k ec-256
+    /root/.acme.sh/acme.sh --issue -d $domain --standalone -k ec-384 --force
     if [[ $? -ne 0 ]]; then
         print_error "Failed to obtain SSL certificate from Let's Encrypt"
         return 1
