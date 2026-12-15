@@ -29,20 +29,45 @@ echo -e "   ${CYAN}•${NC} Status        : INSTALLING"
 echo -e "${CYAN_SOFT}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 
 # ========================================
+# DEPENDENCIES
+# ========================================
+echo -e " ${WHITE}Checking Dependencies:${NC}"
+apt-get install -y wget ca-certificates python3 iproute2 procps >/dev/null 2>&1 || true
+
+# ========================================
 # DOWNLOAD
 # ========================================
 echo -e " ${WHITE}Downloading Core:${NC}"
 
-wget -q -O /usr/bin/monitor.py https://raw.githubusercontent.com/ajijainalganteng-wq/scripts/main/LimitHandler/monitor.py
-wget -q -O /usr/bin/triall_clean.py https://raw.githubusercontent.com/ajijainalganteng-wq/scripts/main/LimitHandler/triall_clean.py
+REPO="https://raw.githubusercontent.com/ajijainalganteng-wq/scripts/main/LimitHandler"
 
-chmod +x /usr/bin/monitor.py
-chmod +x /usr/bin/triall_clean.py
+# unduh ke file sementara, pastikan benar-benar kode Python (bukan halaman 404)
+for f in monitor.py triall_clean.py; do
+    if ! wget -q -O "/tmp/$f" "$REPO/$f" || ! python3 -c "import ast; ast.parse(open('/tmp/$f').read())" 2>/dev/null; then
+        echo -e "${RED}✖ Failed to download or invalid file: $f${NC}"
+        rm -f "/tmp/$f"
+        exit 1
+    fi
+    install -m 755 "/tmp/$f" "/usr/bin/$f"
+    rm -f "/tmp/$f"
+done
 # ========================================
 # LOG FILE
 # ========================================
 touch /var/log/lunatic_monitor.log
 chmod 644 /var/log/lunatic_monitor.log
+
+cat > /etc/logrotate.d/lunatic_monitor <<LOGEOF
+/var/log/lunatic_monitor.log {
+    weekly
+    rotate 4
+    size 5M
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+LOGEOF
 
 # ========================================
 # CREATE SERVICE
@@ -58,7 +83,7 @@ After=network.target
 Type=simple
 ExecStart=/usr/bin/python3 /usr/bin/monitor.py
 Restart=always
-RestartSec=1
+RestartSec=3
 User=root
 
 # Performance Boost
@@ -110,7 +135,7 @@ systemctl start triall.timer
 
 sleep 1
 
-STATUS=$(systemctl is-active lunatic-monitor)
+STATUS=$(systemctl is-active monitor || true)
 
 # ========================================
 # RESULT
@@ -139,7 +164,7 @@ echo -e "   ${CYAN}•${NC} IP Blocking Engine"
 
 echo ""
 echo -e " ${WHITE}System Status:${NC}"
-echo -e "   ${CYAN}•${NC} Monitor Engine   : ACTIVE"
+echo -e "   ${CYAN}•${NC} Monitor Engine   : ${GREEN}${STATUS^^}${NC}"
 echo -e "   ${CYAN}•${NC} Auto Protection  : ENABLED"
 echo -e "   ${CYAN}•${NC} Enforcement Mode : AGGRESSIVE"
 
