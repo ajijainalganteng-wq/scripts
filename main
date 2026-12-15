@@ -787,8 +787,8 @@ After=network.target
 Wants=network.target
 [Service]
 Type=simple
-User=www-data
-Group=www-data
+User=root
+Group=root
 RuntimeDirectory=xray
 RuntimeDirectoryMode=0755
 ExecStart=/usr/local/bin/xray run -config /etc/xray/config.json
