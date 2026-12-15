@@ -1,181 +1,181 @@
 #!/usr/bin/env python3
+"""
+Auto Trial Cleaner (dijalankan tiap menit oleh triall.timer)
+Menghapus akun trial yang expired / multi login.
 
-import json, os, time, subprocess
+Memakai fungsi bersama dari monitor.py (harus berada di folder yang sama: /usr/bin).
+"""
+import os, sys, json, time, html
 from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import monitor as M
+except ImportError as e:
+    print(f"monitor.py tidak ditemukan/rusak: {e}", file=sys.stderr)
+    sys.exit(1)
 
 FILES = {
     "zivpn": "/etc/lunatic/triall/ziv-triall.json",
     "vmess": "/etc/lunatic/triall/vme-triall.json",
     "vless": "/etc/lunatic/triall/vle-triall.json",
     "trojan": "/etc/lunatic/triall/tro-triall.json",
-    "ssh": "/etc/lunatic/triall/ssh-triall.json"
+    "ssh": "/etc/lunatic/triall/ssh-triall.json",
 }
 
-XRAY = "/etc/xray/config.json"
 ZIV_DB = "/etc/zivpn/users.db"
 ZIV_CFG = "/etc/zivpn/config.json"
-TELE_JSON = "/etc/lunatic/telegram.json"
-XRAY_LOG = "/var/log/xray/access.log"
+
+DATE_FORMATS = (
+    "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+    "%d %b %Y %H:%M:%S", "%d %b %Y %H:%M", "%d %b %Y",
+    "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%d-%m-%Y",
+    "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", "%Y/%m/%d",
+)
+
 
 # ===============================
 # BASIC
 # ===============================
-def run(cmd):
-    subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
 def now():
     return int(time.time())
 
+
 def parse(t):
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
-        try:
-            return int(datetime.strptime(t, fmt).timestamp())
-        except:
-            continue
-    return 0
-
-def load(path):
-    if not os.path.exists(path): return []
-    try: return json.load(open(path))
-    except: return []
-
-def save(path, data):
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
-
-# ===============================
-# TELEGRAM
-# ===============================
-def notif(msg):
-    try:
-        d = load(TELE_JSON)
-        key = d.get("main", {}).get("bot_key", "")
-        chat = d.get("main", {}).get("chat_id", "")
-        if not key or not chat: return
-
-        run(f'curl -s -X POST https://api.telegram.org/bot{key}/sendMessage '
-            f'-d chat_id={chat} -d parse_mode=HTML -d text="{msg}"')
-    except:
-        pass
-
-# ===============================
-# XRAY IP TRACK
-# ===============================
-def get_ips(user):
-    ips = set()
-    if os.path.exists(XRAY_LOG):
-        for line in open(XRAY_LOG):
-            if user in line:
+    """Ubah teks/angka tanggal menjadi epoch. 0 = tidak bisa dibaca."""
+    if isinstance(t, (int, float)):
+        v = float(t)
+    else:
+        t = str(t or "").strip()
+        if not t:
+            return 0
+        if t.replace(".", "", 1).isdigit():
+            v = float(t)
+        else:
+            for fmt in DATE_FORMATS:
                 try:
-                    ip = line.split()[2].split(":")[0].replace("tcp://","")
-                    ips.add(ip)
-                except:
-                    pass
-    return list(ips)
+                    return int(datetime.strptime(t, fmt).timestamp())
+                except ValueError:
+                    continue
+            return 0
+    return int(v / 1000) if v > 1e11 else int(v)      # milidetik -> detik
 
-# ===============================
-# FORCE DISCONNECT
-# ===============================
-def force_dc(user, proto):
-    ips = get_ips(user)
 
-    for ip in ips:
-        run(f"iptables -I INPUT -s {ip} -j DROP")
-        run(f"iptables -I OUTPUT -d {ip} -j DROP")
+def load_list(path):
+    """[] jika file belum ada, None jika ada tapi tidak bisa dibaca (JANGAN ditimpa)."""
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, list) else None
 
-    run(f"pkill -f {user}")
-
-    if proto == "ssh":
-        run("systemctl restart ssh")
-        run("systemctl restart dropbear")
-        run("systemctl restart ws")
-    elif proto != "zivpn":
-        run("systemctl restart xray")
-
-    return ips
 
 # ===============================
 # CLEANERS
 # ===============================
-def clean_xray(user):
-    data = load(XRAY)
-    for i in data.get("inbounds", []):
-        if "clients" in i.get("settings", {}):
-            i["settings"]["clients"] = [
-                c for c in i["settings"]["clients"]
-                if c.get("email") != user and c.get("password") != user
-            ]
-    save(XRAY, data)
-
 def clean_zivpn(user):
-    if os.path.exists(ZIV_DB):
-        lines = open(ZIV_DB).readlines()
-        open(ZIV_DB, "w").writelines([l for l in lines if not l.startswith(user + ":")])
+    """Return True jika berhasil (atau user memang tidak ada)."""
+    try:
+        if os.path.exists(ZIV_DB):
+            with open(ZIV_DB) as f:
+                lines = f.readlines()
+            keep = [l for l in lines if not l.startswith(user + ":")]
+            if len(keep) != len(lines):
+                M.atomic_write(ZIV_DB, "".join(keep))
 
-    if os.path.exists(ZIV_CFG):
-        data = load(ZIV_CFG)
-        if "auth" in data:
-            data["auth"]["config"] = [x for x in data["auth"]["config"] if x != user]
-            save(ZIV_CFG, data)
+        if os.path.exists(ZIV_CFG):
+            with open(ZIV_CFG) as f:
+                data = json.load(f)
+            auth = data.get("auth", {}) if isinstance(data, dict) else {}
+            if isinstance(auth.get("config"), list) and user in auth["config"]:
+                auth["config"] = [x for x in auth["config"] if x != user]
+                M.atomic_write(ZIV_CFG, json.dumps(data, indent=2))
+        return True
+    except (OSError, ValueError) as e:
+        M.log(f"zivpn: gagal hapus {user}: {e}")
+        return False
 
-def clean_ssh(user):
-    run(f"userdel -r {user}")
+
+def remove_user(proto, user):
+    """Return (ok, xray_berubah, zivpn_berubah)."""
+    if proto == "zivpn":
+        return clean_zivpn(user), False, True
+    ok, xray_changed = M.delete_user(user, proto)
+    if ok:
+        M.cleanup_files(proto, user)
+    return ok, xray_changed, False
+
 
 # ===============================
 # MAIN
 # ===============================
-deleted = []
+def main():
+    xr, ss = M.xray_ips(), M.ssh_ips()
+    deleted = []
+    restart_xray = restart_ziv = False
 
-for proto, path in FILES.items():
-    data = load(path)
-    new = []
-
-    for u in data:
-        exp = parse(u.get("expired", ""))
-        user = u.get("username") or u.get("password")
-        limit = int(u.get("limit_ip", 0))
-
-        # ===== EXPIRED
-        if exp and exp < now():
-            force_dc(user, proto)
-
-            if proto == "zivpn":
-                clean_zivpn(user)
-            elif proto == "ssh":
-                clean_ssh(user)
-            else:
-                clean_xray(user)
-
-            deleted.append(f"{user} ({proto})")
+    for proto, path in FILES.items():
+        data = load_list(path)
+        if data is None:
+            M.log(f"{path} tidak bisa dibaca, dilewati")
             continue
 
-        # ===== MULTI LOGIN (SKIP ZIVPN)
-        if proto != "zivpn":
-            ips = get_ips(user)
-
-            if limit > 0 and len(ips) > limit:
-                force_dc(user, proto)
-
-                if proto == "ssh":
-                    clean_ssh(user)
-                else:
-                    clean_xray(user)
-
-                deleted.append(f"{user} ({proto}) [MULTI {len(ips)}/{limit}]")
+        keep, changed = [], False
+        for u in data:
+            user = str(u.get("username") or u.get("password") or "") if isinstance(u, dict) else ""
+            if not user:
+                keep.append(u)
                 continue
 
-        new.append(u)
+            exp = parse(u.get("expired", ""))
+            try:
+                limit = int(u.get("limit_ip", 0))
+            except (TypeError, ValueError):
+                limit = 0
 
-    save(path, new)
+            reason = None
+            if exp and exp < now():
+                reason = "EXPIRED"
+            elif proto != "zivpn" and limit > 0:
+                ips = (ss if proto == "ssh" else xr).get(user, set())
+                if len(ips) > limit:
+                    reason = f"MULTI {len(ips)}/{limit}"
 
-# ===============================
-# NOTIF
-# ===============================
-if deleted:
-    msg = "<b>🔥 TRIAL GUARD</b>\n━━━━━━━━━━━━━━\n\n"
-    for x in deleted:
-        msg += f"• <code>{x}</code>\n"
-    msg += "\n━━━━━━━━━━━━━━\n"
-    msg += f"<b>Time :</b> <code>{datetime.now()}</code>"
+            if not reason:
+                keep.append(u)
+                continue
 
-    notif(msg)
+            ok, xray_changed, ziv_changed = remove_user(proto, user)
+            if not ok:
+                keep.append(u)          # coba lagi menit berikutnya
+                continue
+
+            changed = True
+            restart_xray |= xray_changed
+            restart_ziv |= ziv_changed
+            deleted.append(f"{user} ({proto})" + ("" if reason == "EXPIRED" else f" [{reason}]"))
+
+        if changed:
+            M.atomic_write(path, json.dumps(keep, indent=2))
+
+    # restart SETELAH config diubah, satu kali saja
+    if restart_xray:
+        M.run(["systemctl", "restart", "xray"], timeout=30)
+    if restart_ziv:
+        M.run(["systemctl", "restart", "zivpn"], timeout=30)
+
+    if deleted:
+        msg = "<b>🔥 TRIAL GUARD</b>\n━━━━━━━━━━━━━━\n\n"
+        for x in deleted:
+            msg += f"• <code>{html.escape(x)}</code>\n"
+        msg += "\n━━━━━━━━━━━━━━\n"
+        msg += f"<b>Time :</b> <code>{datetime.now():%Y-%m-%d %H:%M:%S}</code>"
+        M.telegram_post("main", msg)
+        M.log("trial dihapus: " + ", ".join(deleted))
+
+
+if __name__ == "__main__":
+    main()
