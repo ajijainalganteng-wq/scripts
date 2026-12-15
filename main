@@ -960,6 +960,39 @@ DROPBEAR_SETUP(){
 }
 
 # ══════════════════════════════════════════════
+#              STUNNEL SETUP (SSH SSL 443)
+# ══════════════════════════════════════════════
+STUNNEL_SETUP(){
+    clear
+    print_install "Installing Stunnel (SSH SSL)"
+
+    (apt install stunnel4 -y >/dev/null 2>&1) & loading $! "Installing Stunnel4"
+
+    # Port OpenSSH diambil dari sshd_config, default 22
+    local SSH_PORT
+    SSH_PORT=$(grep -m1 -E '^Port ' /etc/ssh/sshd_config | awk '{print $2}')
+    SSH_PORT=${SSH_PORT:-22}
+
+    cat > /etc/stunnel/stunnel.conf <<EOF
+pid = /var/run/stunnel4.pid
+client = no
+socket = a:SO_REUSEADDR=1
+cert = /etc/xray/xray.crt
+key = /etc/xray/xray.key
+
+[ssh-ssl]
+accept = 127.0.0.1:777
+connect = 127.0.0.1:${SSH_PORT}
+EOF
+
+    [[ -f /etc/default/stunnel4 ]] && sed -i 's/^ENABLED=0/ENABLED=1/' /etc/default/stunnel4
+    systemctl enable stunnel4 >/dev/null 2>&1
+    systemctl restart stunnel4 >/dev/null 2>&1
+
+    print_success "Stunnel installed (777 -> ${SSH_PORT})"
+}
+
+# ══════════════════════════════════════════════
 #              VNSTATS SETUP
 # ══════════════════════════════════════════════
 vnSTATS_SETUP(){
