@@ -649,10 +649,9 @@ SSL_SETUP() {
 
     (~/.acme.sh/acme.sh --installcert -d "$domain" \
         --fullchainpath /etc/xray/xray.crt \
-        --keypath /etc/xray/xray.key \
-        --ecc >/dev/null 2>&1) & loading $! "Installing certificate to Xray"
+        --keypath /etc/xray/xray.key --ecc >/dev/null 2>&1) & loading $! "Installing certificate to Xray"
 
-    chmod 600 /etc/xray/xray.key /etc/xray/xray.crt
+    chmod 600 /etc/xray/xray.key
 
     print_success "SSL certificate installed for $domain"
 }
