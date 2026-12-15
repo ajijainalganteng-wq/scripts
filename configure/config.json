@@ -1,10 +1,29 @@
-{
-  "log" : {
-    "access": "/var/log/xray/access.log",
+  {
+  "log": {
+    "loglevel": "warning",
     "error": "/var/log/xray/error.log",
-    "loglevel": "warning"
-  },
-  "inbounds": [
+    "access": "/var/log/xray/access.log"
+   },
+   "api": {
+    "services": [
+      "HandlerService",
+      "LoggerService",
+      "StatsService"
+     ],
+    "tag": "api"
+    },
+    "stats": {},
+    "policy": {
+    "levels": {
+      "0": {
+        "handshake": 2,
+        "connIdle": 128,
+        "statsUserUplink": true,
+        "statsUserDownlink": true
+        }
+       }
+      },
+      "inbounds": [
       {
       "listen": "127.0.0.1",
       "port": 10000,
@@ -13,8 +32,8 @@
         "address": "127.0.0.1"
       },
       "tag": "api"
-    },
-   {
+      },
+      {
      "listen": "127.0.0.1",
      "port": "10001",
      "protocol": "vless",
@@ -22,7 +41,7 @@
           "decryption":"none",
             "clients": [
                {
-                 "id": "${uuid}"                 
+                 "id": "1d1c1d94-6987-4658-a4dc-8821a30fe7e0"
 #vless
              }
           ]
@@ -41,7 +60,7 @@
       "settings": {
             "clients": [
                {
-                 "id": "${uuid}",
+                 "id": "1d1c1d94-6987-4658-a4dc-8821a30fe7e0",
                  "alterId": 0
 #vmess
              }
@@ -51,18 +70,18 @@
          "network": "ws",
             "wsSettings": {
                 "path": "/vmess"
-          }
-        }
-     },
-    {
+           }
+         }
+       },
+       {
       "listen": "127.0.0.1",
       "port": "10003",
       "protocol": "trojan",
       "settings": {
-          "decryption":"none",		
+          "decryption":"none",
            "clients": [
               {
-                 "password": "${uuid}"
+                 "password": "1d1c1d94-6987-4658-a4dc-8821a30fe7e0"
 #trojanws
               }
           ],
@@ -71,11 +90,11 @@
        "streamSettings":{
            "network": "ws",
            "wsSettings": {
-               "path": "/trojan"
+               "path": "/trojan-ws"
             }
          }
      },
-    {
+      {
          "listen": "127.0.0.1",
         "port": "10004",
         "protocol": "shadowsocks",
@@ -83,7 +102,7 @@
            "clients": [
            {
            "method": "aes-128-gcm",
-          "password": "${uuid}"
+          "password": "1d1c1d94-6987-4658-a4dc-8821a30fe7e0"
 #ssws
            }
           ],
@@ -95,16 +114,16 @@
                "path": "/ss-ws"
            }
         }
-     },	
+     },
       {
         "listen": "127.0.0.1",
-     "port": "10005",
+        "port": "10005",
         "protocol": "vless",
         "settings": {
          "decryption":"none",
            "clients": [
              {
-               "id": "${uuid}"
+               "id": "1d1c1d94-6987-4658-a4dc-8821a30fe7e0"
 #vlessgrpc
              }
           ]
@@ -118,12 +137,12 @@
      },
      {
       "listen": "127.0.0.1",
-     "port": "10006",
+      "port": "10006",
      "protocol": "vmess",
       "settings": {
             "clients": [
                {
-                 "id": "${uuid}",
+                 "id": "1d1c1d94-6987-4658-a4dc-8821a30fe7e0",
                  "alterId": 0
 #vmessgrpc
              }
@@ -138,13 +157,13 @@
      },
      {
         "listen": "127.0.0.1",
-     "port": "10007",
+        "port": "10007",
         "protocol": "trojan",
         "settings": {
           "decryption":"none",
              "clients": [
                {
-                 "password": "${uuid}"
+                 "password": "1d1c1d94-6987-4658-a4dc-8821a30fe7e0"
 #trojangrpc
                }
            ]
@@ -164,8 +183,8 @@
         "clients": [
           {
              "method": "aes-128-gcm",
-             "password": "${uuid}"
-#ssgrpc
+             "password": "1d1c1d94-6987-4658-a4dc-8821a30fe7e0"
+#ssgrpc 
            }
          ],
            "network": "tcp,udp"
@@ -176,57 +195,40 @@
            "serviceName": "ss-grpc"
           }
        }
-    }	
+    }
   ],
-  "outbounds": [
+    "outbounds": [
     {
+      "tag": "direct",
       "protocol": "freedom",
       "settings": {}
     },
     {
+      "tag": "proxy",
+      "protocol": "freedom",
+      "settings": {}
+    },
+    {
+      "tag": "dnsOut",
+      "protocol": "freedom",
+      "settings": {}
+    },
+    {
+      "tag": "block",
       "protocol": "blackhole",
-      "settings": {},
-      "tag": "blocked"
+      "settings": {}
+    },
+    {
+      "tag": "blocked",
+      "protocol": "blackhole",
+      "settings": {}
+    },
+    {
+      "tag": "reject",
+      "protocol": "blackhole",
+      "settings": {}
     }
   ],
-  "routing": {
-    "rules": [
-      {
-        "type": "field",
-        "ip": [
-          "0.0.0.0/8",
-          "10.0.0.0/8",
-          "100.64.0.0/10",
-          "169.254.0.0/16",
-          "172.16.0.0/12",
-          "192.0.0.0/24",
-          "192.0.2.0/24",
-          "192.168.0.0/16",
-          "198.18.0.0/15",
-          "198.51.100.0/24",
-          "203.0.113.0/24",
-          "::1/128",
-          "fc00::/7",
-          "fe80::/10"
-        ],
-        "outboundTag": "blocked"
-      },
-      {
-        "inboundTag": [
-          "api"
-        ],
-        "outboundTag": "api",
-        "type": "field"
-      },
-      {
-        "type": "field",
-        "outboundTag": "blocked",
-        "protocol": [
-          "bittorrent"
-        ]
-      }
-    ]
-  },
   "stats": {},
   "api": {
     "services": [
@@ -246,6 +248,33 @@
       "statsInboundDownlink": true,
       "statsOutboundUplink" : true,
       "statsOutboundDownlink" : true
+     }
+    },
+    "dns": {
+      "hosts": {
+        "dns.google": "8.8.8.8",
+        "dns.pub": "119.29.29.29",
+        "dns.alidns.com": "223.5.5.5",
+        "geosite:category-ads-all": "127.0.0.1"
+      },
+      "servers": [
+        {
+          "address": "https://1.1.1.1/dns-query",
+          "domains": ["geosite:geolocation-!cn"],
+          "expectIPs": ["geoip:!cn"]
+        },
+        "8.8.8.8",
+        {
+          "address": "114.114.114.114",
+          "port": 53,
+          "domains": ["geosite:cn", "geosite:category-games@cn"],
+          "expectIPs": ["geoip:cn"],
+          "skipFallback": true
+        },
+        {
+          "address": "localhost",
+          "skipFallback": true
+        }
+       ]
+      }
     }
-  }
-}
