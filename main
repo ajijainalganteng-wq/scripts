@@ -1507,6 +1507,7 @@ function RUN_INSTALLER() {
     run_step "Setting up LimitHandler"                 LIMIT_HANDLER
     run_step "Configuring SSHD"                        SSHD_SETUP
     run_step "Installing Dropbear v2019.78"            DROPBEAR_SETUP
+    run_step "Installing Stunnel (SSH SSL)"            STUNNEL_SETUP
     run_step "Installing Vnstat bandwidth monitor"     vnSTATS_SETUP
     run_step "Installing OpenVPN"                      OPVPN_SETUP
     run_step "Installing Rclone & Wondershaper"        RCLONE_SETUP
@@ -1539,6 +1540,7 @@ function RESTART_SERVICE() {
     local services=(
         nginx
         xray
+        stunnel4
         haproxy
         openvpn
         dropbear
