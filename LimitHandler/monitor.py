@@ -10,7 +10,7 @@ Python 3.12 / 3.13 / 3.14 di Ubuntu terbaru.
 """
 import os, re, json, time, pwd, fcntl, shutil, html, ipaddress, tempfile
 import subprocess, traceback
-import urllib.parse, urllib.request
+import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 from datetime import datetime
 from contextlib import contextmanager
@@ -27,6 +27,8 @@ LUNATIC_DIR = "/etc/lunatic"
 XRAY_LOG = "/var/log/xray/access.log"
 XRAY_CONFIG = "/etc/xray/config.json"
 TELEGRAM = "/etc/lunatic/telegram.json"
+TELEGRAM_API = os.environ.get("TELEGRAM_API", "https://api.telegram.org")
+TELEGRAM_TIMEOUT = 8
 LOCK_FILE = "/run/lock/lunatic-xray.lock"
 
 CHECK_INTERVAL = 3        # detik antar pengecekan
@@ -107,20 +109,92 @@ def config_lock():
 
 
 # ================= TELEGRAM =================
+def clean_secret(v):
+    """Bersihkan nilai hasil paste: spasi/enter/kutip tersembunyi, awalan 'bot'."""
+    v = str(v or "").strip().strip("\"'").strip()
+    v = re.sub(r"\s+", "", v)
+    if re.match(r"^bot\d+:", v):
+        v = v[3:]
+    return v
+
+
+def telegram_creds(section):
+    conf = load_json(TELEGRAM, {})
+    sec = conf.get(section, {}) if isinstance(conf, dict) else {}
+    if not isinstance(sec, dict):
+        return "", ""
+    return clean_secret(sec.get("bot_key")), clean_secret(sec.get("chat_id"))
+
+
+def telegram_try(key, chat, text):
+    """Kirim satu pesan. Return (ok, alasan). Token TIDAK PERNAH ikut ditulis ke log."""
+    data = urllib.parse.urlencode(
+        {"chat_id": chat, "text": text, "parse_mode": "HTML",
+         "disable_web_page_preview": "true"}).encode()
+    req = urllib.request.Request(f"{TELEGRAM_API}/bot{key}/sendMessage", data=data)
+    for attempt in (1, 2):
+        try:
+            urllib.request.urlopen(req, timeout=TELEGRAM_TIMEOUT).read()
+            return True, "ok"
+        except urllib.error.HTTPError as e:
+            try:
+                desc = json.loads(e.read().decode("utf-8", "ignore")).get("description", "")
+            except Exception:
+                desc = ""
+            reason = f"HTTP {e.code} {desc}".strip()
+            if e.code in (429,) or e.code >= 500:
+                if attempt == 1:
+                    time.sleep(2)
+                    continue
+            return False, reason          # 400/401/403/404 = salah config, percuma diulang
+        except Exception as e:
+            reason = f"{type(e).__name__}: {getattr(e, 'reason', e)}"
+            if attempt == 1:
+                time.sleep(1)
+                continue
+            return False, reason
+    return False, "unknown"
+
+
 def telegram_post(section, text):
-    try:
-        conf = load_json(TELEGRAM, {})
-        sec = conf.get(section, {}) if isinstance(conf, dict) else {}
-        key, chat = sec.get("bot_key"), sec.get("chat_id")
+    """
+    Kirim ke bot `section`. Jika section 'monitor' kosong/gagal, otomatis dicoba
+    lewat bot 'main' supaya notifikasi penting tidak hilang.
+    Return True jika terkirim. Semua kegagalan dicatat di log dengan alasan jelas.
+    """
+    order = [section] + (["main"] if section == "monitor" else [])
+    tried = set()
+    for sec in order:
+        key, chat = telegram_creds(sec)
         if not key or not chat:
-            return
-        data = urllib.parse.urlencode(
-            {"chat_id": chat, "text": text, "parse_mode": "HTML"}).encode()
-        req = urllib.request.Request(
-            f"https://api.telegram.org/bot{key}/sendMessage", data=data)
-        urllib.request.urlopen(req, timeout=5).read()
-    except Exception as e:
-        log(f"telegram gagal: {type(e).__name__}")
+            log(f"telegram [{sec}] belum diisi di {TELEGRAM}")
+            continue
+        if (key, chat) in tried:
+            continue
+        tried.add((key, chat))
+        ok, reason = telegram_try(key, chat, text)
+        if ok:
+            if sec != section:
+                log(f"telegram [{section}] gagal, terkirim lewat [{sec}]")
+            return True
+        log(f"telegram [{sec}] gagal: {reason}")
+    return False
+
+
+def telegram_selftest():
+    """python3 /usr/bin/monitor.py --test  -> kirim pesan tes ke tiap bot."""
+    allok = True
+    for sec in ("monitor", "main"):
+        key, chat = telegram_creds(sec)
+        if not key or not chat:
+            print(f"[{sec}] BELUM DIISI di {TELEGRAM}")
+            allok = False
+            continue
+        ok, reason = telegram_try(
+            key, chat, f"✅ <b>Tes notifikasi [{sec}]</b>\n{datetime.now():%d %b %Y %H:%M:%S}")
+        print(f"[{sec}] {'OK, pesan tes terkirim' if ok else 'GAGAL -> ' + reason}")
+        allok &= ok
+    return allok
 
 
 def send(title, user, service, info="", ips=None):
@@ -141,7 +215,7 @@ def send(title, user, service, info="", ips=None):
 ⏰ Time    : {datetime.now().strftime('%d %b %Y %H:%M:%S')}
 <b>━━━━━━━━━━━━━━━━━━</b>
 """
-    telegram_post("monitor", msg)
+    return telegram_post("monitor", msg)
 
 
 # ================= XRAY CONFIG =================
@@ -537,6 +611,9 @@ def check():
 
 # ================= MAIN =================
 if __name__ == "__main__":
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] in ("--test", "test"):
+        sys.exit(0 if telegram_selftest() else 1)
     log("monitor started")
     while True:
         try:
