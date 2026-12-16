@@ -981,7 +981,7 @@ cert = /etc/xray/xray.crt
 key = /etc/xray/xray.key
 
 [ssh-ssl]
-accept = 127.0.0.1:777
+accept = 777
 connect = 127.0.0.1:${SSH_PORT}
 EOF
 
