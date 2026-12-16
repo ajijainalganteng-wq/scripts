@@ -284,6 +284,7 @@ frontend http_ws
     bind *:2082
     mode tcp
     tcp-request inspect-delay 500ms
+    tcp-request content accept if { req.ssl_hello_type 1 }
     acl is_ssh req.payload(0,7) -m bin 5353482d322e30
     use_backend dropbear_backend if is_ssh
     default_backend nginx_h1
@@ -294,6 +295,7 @@ frontend tls_443
     bind *:443 ssl crt /etc/haproxy/hap.pem alpn h2,http/1.1
     mode tcp
     tcp-request inspect-delay 500ms
+    tcp-request content accept if { req.ssl_hello_type 1 }
     acl is_ssh req.payload(0,7) -m bin 5353482d322e30
     acl is_h2 ssl_fc_alpn -i h2
     use_backend openssh_backend if is_ssh
