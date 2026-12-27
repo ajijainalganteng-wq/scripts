@@ -194,6 +194,62 @@ def xray_test_ok(text):
         os.unlink(name)
 
 
+def _object_span(lines, idx):
+    """(awal, akhir) baris objek JSON yang memuat baris idx. Baris marker '#' diabaikan."""
+    depth, start = 0, None
+    for k in range(idx, -1, -1):
+        if lines[k].lstrip().startswith("#"):
+            continue
+        for ch in reversed(lines[k]):
+            if ch == "}":
+                depth += 1
+            elif ch == "{":
+                if depth == 0:
+                    start = k
+                    break
+                depth -= 1
+        if start is not None:
+            break
+    if start is None:
+        return None
+    depth = 0
+    for k in range(start, len(lines)):
+        if lines[k].lstrip().startswith("#"):
+            continue
+        for ch in lines[k]:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return start, k
+    return None
+
+
+def remove_client_block(text, user):
+    """
+    Hapus objek klien yang ditulis banyak baris (mis. oleh jq) dan memuat user.
+    Marker '#' dibiarkan utuh. Return teks baru, atau None jika gagal.
+    """
+    pat = re.compile(r'"(?:email|password)"\s*:\s*"' + re.escape(user) + r'"')
+    changed = False
+    for _ in range(20):
+        lines = text.split("\n")
+        hits = [i for i, l in enumerate(lines)
+                if pat.search(l) and not l.lstrip().startswith("#")]
+        if not hits:
+            break
+        span = _object_span(lines, hits[0])
+        if span is None:
+            return None
+        s, e = span
+        lines[s:e + 1] = [l for l in lines[s:e + 1] if l.lstrip().startswith("#")]
+        # koma yang tertinggal sebelum ']' atau '}' (marker boleh di antaranya)
+        text = re.sub(r",(\s*(?:#[^\n]*\n\s*)*[\]}])", r"\1", "\n".join(lines))
+        changed = True
+    return text if changed else None
+
+
 def remove_xray_user(user):
     """
     Hapus user dari config.json TANPA merusak marker (#vless dst).
@@ -219,6 +275,12 @@ def remove_xray_user(user):
                 if not ((pat.search(l) and l.lstrip().startswith("},{")) or note.match(l))]
         new_text = "\n".join(kept)
         new_cfg = parse_config(new_text)
+
+        if new_cfg is None or has_user(new_cfg, user):
+            # klien yang ditulis banyak baris (jq): hapus objeknya, marker '#' tetap utuh
+            block = remove_client_block(text, user)
+            if block is not None:
+                new_text, new_cfg = block, parse_config(block)
 
         if new_cfg is None or has_user(new_cfg, user):
             # fallback hanya jika config tidak memakai marker sama sekali
@@ -422,7 +484,7 @@ def kill_ssh_user(user):
     try:
         pw = pwd.getpwnam(user)
     except KeyError:
-        return False
+        return True          # user sudah tidak ada: tidak ada yang perlu dihapus
     if pw.pw_uid < 1000:        # jangan pernah menyentuh akun sistem
         return False
     run(["pkill", "-KILL", "-u", user])
