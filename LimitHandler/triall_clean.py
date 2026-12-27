@@ -5,7 +5,7 @@ Menghapus akun trial yang expired / multi login.
 
 Memakai fungsi bersama dari monitor.py (harus berada di folder yang sama: /usr/bin).
 """
-import os, sys, json, time, html
+import os, sys, json, time, html, re
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -22,6 +22,17 @@ FILES = {
     "trojan": "/etc/lunatic/triall/tro-triall.json",
     "ssh": "/etc/lunatic/triall/ssh-triall.json",
 }
+
+# Registri trial SSH dari BOT: baris '#trial# ssh <user> <ip> <YYYY-MM-DD HH:MM>'
+TXT_FILES = {
+    "ssh": "/etc/lunatic/triall/triall.db",
+}
+TRIAL_TXT_RE = re.compile(r"^#trial#\s+ssh\s+(\S+)\s+(\S+)\s+(.+?)\s*$")
+TRIAL_FILE_CLEAN = [
+    "/etc/lunatic/triall/ip/{u}",
+    "/etc/lunatic/triall/detail/{u}.txt",
+    "/var/www/html/ssh-{u}.txt",
+]
 
 ZIV_DB = "/etc/zivpn/users.db"
 ZIV_CFG = "/etc/zivpn/config.json"
@@ -112,11 +123,49 @@ def remove_user(proto, user):
 # ===============================
 # MAIN
 # ===============================
+def load_txt(path):
+    """[(baris_mentah, info|None)] ; info = dict username/limit_ip/expired. None jika tak terbaca."""
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path) as f:
+            raw_lines = f.read().split("\n")
+    except OSError:
+        return None
+    out = []
+    for raw in raw_lines:
+        if not raw.strip():
+            continue
+        m = TRIAL_TXT_RE.match(raw)
+        if m:
+            out.append((raw, {"username": m.group(1), "limit_ip": m.group(2), "expired": m.group(3)}))
+        else:
+            out.append((raw, None))
+    return out
+
+
+def decide(user, u, proto, xr, ss):
+    """Alasan penghapusan ('EXPIRED' / 'MULTI x/y') atau None."""
+    exp = parse(u.get("expired", ""))
+    try:
+        limit = int(u.get("limit_ip", 0))
+    except (TypeError, ValueError):
+        limit = 0
+    if exp and exp < now():
+        return "EXPIRED"
+    if proto != "zivpn" and limit > 0:
+        ips = (ss if proto == "ssh" else xr).get(user, set())
+        if len(ips) > limit:
+            return f"MULTI {len(ips)}/{limit}"
+    return None
+
+
 def main():
     xr, ss = M.xray_ips(), M.ssh_ips()
     deleted = []
     restart_xray = restart_ziv = False
 
+    # 1) registri JSON (trial dari menu)
     for proto, path in FILES.items():
         data = load_list(path)
         if data is None:
@@ -130,20 +179,7 @@ def main():
                 keep.append(u)
                 continue
 
-            exp = parse(u.get("expired", ""))
-            try:
-                limit = int(u.get("limit_ip", 0))
-            except (TypeError, ValueError):
-                limit = 0
-
-            reason = None
-            if exp and exp < now():
-                reason = "EXPIRED"
-            elif proto != "zivpn" and limit > 0:
-                ips = (ss if proto == "ssh" else xr).get(user, set())
-                if len(ips) > limit:
-                    reason = f"MULTI {len(ips)}/{limit}"
-
+            reason = decide(user, u, proto, xr, ss)
             if not reason:
                 keep.append(u)
                 continue
@@ -160,6 +196,42 @@ def main():
 
         if changed:
             M.atomic_write(path, json.dumps(keep, indent=2))
+
+    # 2) registri teks (trial SSH dari bot, triall.db)
+    for proto, path in TXT_FILES.items():
+        entries = load_txt(path)
+        if entries is None:
+            M.log(f"{path} tidak bisa dibaca, dilewati")
+            continue
+
+        keep, changed = [], False
+        for raw, info in entries:
+            if info is None:
+                keep.append(raw)
+                continue
+            user = info["username"]
+            reason = decide(user, info, proto, xr, ss)
+            if not reason:
+                keep.append(raw)
+                continue
+
+            ok, xray_changed, ziv_changed = remove_user(proto, user)
+            if not ok:
+                keep.append(raw)
+                continue
+
+            for pat in TRIAL_FILE_CLEAN:
+                try:
+                    os.remove(pat.format(u=user))
+                except OSError:
+                    pass
+            changed = True
+            restart_xray |= xray_changed
+            restart_ziv |= ziv_changed
+            deleted.append(f"{user} ({proto})" + ("" if reason == "EXPIRED" else f" [{reason}]"))
+
+        if changed:
+            M.atomic_write(path, "\n".join(keep) + "\n")
 
     # restart SETELAH config diubah, satu kali saja
     if restart_xray:
