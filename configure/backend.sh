@@ -3,16 +3,15 @@
 #  SETUP JALUR XRAY · HAProxy (TLS) + PROXY protocol + Nginx (SSH WS & web)
 # =====================================================
 #  Alur koneksi:
-#    80/8080/8880/2080/2082   banner SSH -> Dropbear | selain itu -> xray_ws (HTTP/WS)
-#    443, 8443, 2083          TLS dibuka di HAProxy, lalu:
-#                               h2 (gRPC)    -> xray_grpc
-#                               banner SSH   -> Dropbear (443)
-#                               HTTP / WS    -> xray_ws
-#    xray_ws    127.0.0.1:10100   routing per path    -> inbound Xray (send-proxy-v2)
-#    xray_grpc  127.0.0.1:10101   routing per service -> inbound Xray (send-proxy-v2)
-#    path non-Xray (/ssh, web)   -> Nginx 8001 / 8002 -> ws.py:10015 -> Dropbear:109
-#
-#  Inbound Xray menerima PROXY protocol, jadi IP klien terbaca di statistik dan log.
+#    80/8080/8880/2080/2082   SSH banner -> Dropbear | WS/HTTP ke Xray -> backend Xray | lainnya -> Nginx
+#    443 / 8443 / 2083        TLS dibuka di HAProxy, lalu:
+#                               h2 (gRPC)               -> frontend gRPC -> inbound Xray
+#                               SSH banner (443)        -> Dropbear
+#                               WS Xray (path cocok)    -> inbound Xray
+#                               lainnya                 -> Nginx 8001 (SSH WS, web)
+#    Routing HTTP/1.1 hanya memakai baris request, tanpa parsing HTTP di HAProxy,
+#    sehingga header Upgrade untuk SSH WS dan WebSocket Xray tidak diubah.
+#    Setiap backend Xray memakai send-proxy-v2, jadi IP klien terbaca di Xray.
 #  Semua file diperiksa dulu. Bila ada langkah yang gagal, file dikembalikan dari backup.
 # =====================================================
 set -uo pipefail
@@ -100,18 +99,13 @@ echo "→ konfigurasi HAProxy"
 mkdir -p "$(dirname "$HAP_CONF")"
 render "$HAP_CONF" <<'EOF'
 # =====================================================
-#  HAProxy  ·  IP asli klien sampai ke Xray (PROXY protocol v2)
+#  HAProxy · TLS di 443/8443/2083, routing TCP, PROXY protocol ke Xray
 # =====================================================
-#  Alur:
-#    80/8080/8880/2080/2082 (tanpa TLS)  banner SSH -> Dropbear | selain itu -> xray_ws_in
-#    443 / 8443 / 2083 (TLS dibuka di HAProxy)
-#        h2 (ALPN)                       -> xray_grpc_in
-#        banner SSH (443)                -> Dropbear
-#        HTTP / WS                       -> xray_ws_in
-#    xray_ws_in   -> 127.0.0.1:10100 (frontend mode http, routing per path)
-#    xray_grpc_in -> 127.0.0.1:10101 (frontend h2c, routing per service)
-#    Setiap backend ke inbound Xray memakai send-proxy-v2, jadi Xray melihat IP klien.
-#    Path yang tidak cocok dengan Xray diteruskan ke Nginx (8001 HTTP, 8002 HTTPS).
+#  HTTP/1.1 (SSH WS dan WebSocket Xray) diteruskan sebagai TCP murni.
+#  Pilihan backend hanya berdasarkan baris request, tanpa parsing HTTP,
+#  jadi header Upgrade tidak diubah. Setiap Xray WS punya backend TCP
+#  sendiri dengan send-proxy-v2, sehingga IP klien terbaca di Xray.
+#  gRPC (h2) memakai frontend mode http, karena path gRPC ada di dalam HTTP/2.
 # =====================================================
 
 global
@@ -141,10 +135,19 @@ frontend http_ws
     tcp-request inspect-delay 1s
     acl is_ssh  req.payload(0,7) -m bin 5353482d322e30
     acl is_http req.proto_http
+    acl p_vmess  req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/vmess[/?[:space:]]
+    acl p_vless  req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/vless[/?[:space:]]
+    acl p_trojan req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/trojan-ws[/?[:space:]]
+    acl p_ss     req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/ss-ws[/?[:space:]]
     tcp-request content accept if is_ssh
     tcp-request content accept if is_http
+    tcp-request content accept if WAIT_END
     use_backend dropbear_backend if is_ssh
-    default_backend xray_ws_in
+    use_backend x_vmess_tcp      if p_vmess
+    use_backend x_vless_tcp      if p_vless
+    use_backend x_trojan_tcp     if p_trojan
+    use_backend x_ss_tcp         if p_ss
+    default_backend nginx_h1
 
 # ---- Port 443: TLS dibuka di sini, SNI/bug host bebas ----
 frontend tls_443
@@ -154,50 +157,68 @@ frontend tls_443
     acl is_h2   ssl_fc_alpn -i h2
     acl is_ssh  req.payload(0,7) -m bin 5353482d322e30
     acl is_http req.proto_http
+    acl p_vmess  req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/vmess[/?[:space:]]
+    acl p_vless  req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/vless[/?[:space:]]
+    acl p_trojan req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/trojan-ws[/?[:space:]]
+    acl p_ss     req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/ss-ws[/?[:space:]]
     tcp-request content accept if is_h2
     tcp-request content accept if is_ssh
     tcp-request content accept if is_http
     use_backend xray_grpc_in     if is_h2
     use_backend dropbear_backend if is_ssh
-    use_backend xray_ws_in       if is_http
+    use_backend x_vmess_tcp      if p_vmess
+    use_backend x_vless_tcp      if p_vless
+    use_backend x_trojan_tcp     if p_trojan
+    use_backend x_ss_tcp         if p_ss
+    use_backend nginx_h1         if is_http
     default_backend dropbear_backend
 
-# ---- Port 8443 & 2083: TLS dibuka di sini (sebelumnya diteruskan ke Nginx) ----
+# ---- Port 8443 & 2083: TLS dibuka di sini (Xray WS/gRPC, selain itu ke Nginx) ----
 frontend https_xray
     bind *:8443 ssl crt __HAP_PEM__ alpn h2,http/1.1
     bind *:2083 ssl crt __HAP_PEM__ alpn h2,http/1.1
     mode tcp
     tcp-request inspect-delay 1s
     acl is_h2 ssl_fc_alpn -i h2
-    tcp-request content accept if { ssl_fc }
+    acl p_vmess  req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/vmess[/?[:space:]]
+    acl p_vless  req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/vless[/?[:space:]]
+    acl p_trojan req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/trojan-ws[/?[:space:]]
+    acl p_ss     req.payload(0,0) -m reg ^[A-Z]+[[:space:]]+([a-z]+://[^/[:space:]]+)?/ss-ws[/?[:space:]]
+    tcp-request content accept if is_h2
+    tcp-request content accept if p_vmess
+    tcp-request content accept if p_vless
+    tcp-request content accept if p_trojan
+    tcp-request content accept if p_ss
+    tcp-request content accept if WAIT_END
     use_backend xray_grpc_in if is_h2
-    default_backend xray_ws_in
+    use_backend x_vmess_tcp  if p_vmess
+    use_backend x_vless_tcp  if p_vless
+    use_backend x_trojan_tcp if p_trojan
+    use_backend x_ss_tcp     if p_ss
+    default_backend nginx_h1
 
-# ---- Jalur TCP ke frontend internal (membawa IP klien lewat PROXY v2) ----
-backend xray_ws_in
+# ---- Backend TCP ke inbound Xray (PROXY v2: Xray melihat IP klien) ----
+backend x_vmess_tcp
     mode tcp
-    server xray_ws_in 127.0.0.1:10100 send-proxy-v2
+    server vmess_ws 127.0.0.1:10002 send-proxy-v2
 
+backend x_vless_tcp
+    mode tcp
+    server vless_ws 127.0.0.1:10001 send-proxy-v2
+
+backend x_trojan_tcp
+    mode tcp
+    server trojan_ws 127.0.0.1:10003 send-proxy-v2
+
+backend x_ss_tcp
+    mode tcp
+    server ss_ws 127.0.0.1:10004 send-proxy-v2
+
+# ---- gRPC: TCP ke frontend h2 internal, lalu routing per service ----
 backend xray_grpc_in
     mode tcp
     server xray_grpc_in 127.0.0.1:10101 send-proxy-v2
 
-# ---- Frontend internal WS / HTTP: routing per path ----
-frontend xray_ws
-    bind 127.0.0.1:10100 accept-proxy
-    mode http
-    timeout http-request 10s
-    acl p_vmess  path_beg /vmess
-    acl p_vless  path_beg /vless
-    acl p_trojan path_beg /trojan-ws
-    acl p_ss     path_beg /ss-ws
-    use_backend x_vmess_ws  if p_vmess
-    use_backend x_vless_ws  if p_vless
-    use_backend x_trojan_ws if p_trojan
-    use_backend x_ss_ws     if p_ss
-    default_backend nginx_h1_http
-
-# ---- Frontend internal gRPC (h2c): routing per service ----
 frontend xray_grpc
     bind 127.0.0.1:10101 accept-proxy proto h2
     mode http
@@ -212,36 +233,15 @@ frontend xray_grpc
     use_backend x_ss_grpc     if g_ss
     default_backend nginx_h2_http
 
-# ---- Backend ke inbound Xray (PROXY v2; http-reuse never agar satu PROXY header = satu klien) ----
-backend x_vmess_ws
+backend x_vmess_grpc
     mode http
     http-reuse never
-    server vmess_ws 127.0.0.1:10002 send-proxy-v2
-
-backend x_vless_ws
-    mode http
-    http-reuse never
-    server vless_ws 127.0.0.1:10001 send-proxy-v2
-
-backend x_trojan_ws
-    mode http
-    http-reuse never
-    server trojan_ws 127.0.0.1:10003 send-proxy-v2
-
-backend x_ss_ws
-    mode http
-    http-reuse never
-    server ss_ws 127.0.0.1:10004 send-proxy-v2
+    server vmess_grpc 127.0.0.1:10006 proto h2 send-proxy-v2
 
 backend x_vless_grpc
     mode http
     http-reuse never
     server vless_grpc 127.0.0.1:10005 proto h2 send-proxy-v2
-
-backend x_vmess_grpc
-    mode http
-    http-reuse never
-    server vmess_grpc 127.0.0.1:10006 proto h2 send-proxy-v2
 
 backend x_trojan_grpc
     mode http
@@ -254,8 +254,8 @@ backend x_ss_grpc
     server ss_grpc 127.0.0.1:10008 proto h2 send-proxy-v2
 
 # ---- Nginx: path non-Xray (ws.py SSH WS, web biasa) ----
-backend nginx_h1_http
-    mode http
+backend nginx_h1
+    mode tcp
     server nginx_h1 127.0.0.1:8001
 
 backend nginx_h2_http
@@ -264,7 +264,9 @@ backend nginx_h2_http
 
 # ---- SSH: Dropbear ----
 backend dropbear_backend
+    mode tcp
     server dropbear 127.0.0.1:109
+
 EOF
 if ! out=$(haproxy -c -f "$HAP_CONF" 2>&1); then
     echo "$out" | grep -E 'ALERT|error' | tail -5 >&2
@@ -278,18 +280,12 @@ mkdir -p "$(dirname "$NGX_CONF")"
 render "$NGX_CONF" <<'EOF'
 # ============================================================
 #  Nginx internal, dipanggil HAProxy
-#  8001 : HTTP   <- HAProxy: path non-Xray (SSH WS, web biasa)
+#  8001 : HTTP   <- HAProxy: SSH WS (ws.py) dan web biasa
 #  8002 : HTTPS  <- HAProxy: h2 non-gRPC dan fallback
 #  Jalur Xray (WS & gRPC) TIDAK lewat Nginx: HAProxy mengirimnya langsung
 #  ke inbound Xray dengan PROXY protocol agar IP klien terbaca.
 #  SSH WS: 80/443 -> HAProxy -> Nginx -> ws.py:10015 -> Dropbear:109
 # ============================================================
-
-# Header Connection untuk proxy WebSocket
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      close;
-}
 
 server {
     listen 8001;
@@ -300,12 +296,12 @@ server {
         proxy_pass http://127.0.0.1:10015;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_read_timeout 1h;
-        proxy_send_timeout 1h;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
     }
 
     # Root: SSH WebSocket bila ada "Upgrade: websocket", selain itu halaman web biasa
@@ -313,12 +309,6 @@ server {
         if ($http_upgrade ~* "websocket") {
             proxy_pass http://127.0.0.1:10015;
         }
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-        proxy_set_header Host $host;
-        proxy_read_timeout 1h;
-        proxy_send_timeout 1h;
         root /var/www/html;
         index index.html;
     }
@@ -339,28 +329,23 @@ server {
         proxy_pass http://127.0.0.1:10015;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_read_timeout 1h;
-        proxy_send_timeout 1h;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
     }
 
     location / {
         if ($http_upgrade ~* "websocket") {
             proxy_pass http://127.0.0.1:10015;
         }
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-        proxy_set_header Host $host;
-        proxy_read_timeout 1h;
-        proxy_send_timeout 1h;
         root /var/www/html;
         index index.html;
     }
 }
+
 EOF
 if ! out=$(nginx -t -c "$NGX_MAIN" 2>&1); then
     echo "$out" | tail -5 >&2
