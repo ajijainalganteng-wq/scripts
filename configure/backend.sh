@@ -1,229 +1,119 @@
 #!/bin/bash
+# =====================================================
+#  SETUP JALUR XRAY · HAProxy (TLS) + PROXY protocol + Nginx (SSH WS & web)
+# =====================================================
+#  Alur koneksi:
+#    80/8080/8880/2080/2082   banner SSH -> Dropbear | selain itu -> xray_ws (HTTP/WS)
+#    443, 8443, 2083          TLS dibuka di HAProxy, lalu:
+#                               h2 (gRPC)    -> xray_grpc
+#                               banner SSH   -> Dropbear (443)
+#                               HTTP / WS    -> xray_ws
+#    xray_ws    127.0.0.1:10100   routing per path    -> inbound Xray (send-proxy-v2)
+#    xray_grpc  127.0.0.1:10101   routing per service -> inbound Xray (send-proxy-v2)
+#    path non-Xray (/ssh, web)   -> Nginx 8001 / 8002 -> ws.py:10015 -> Dropbear:109
+#
+#  Inbound Xray menerima PROXY protocol, jadi IP klien terbaca di statistik dan log.
+#  Semua file diperiksa dulu. Bila ada langkah yang gagal, file dikembalikan dari backup.
+# =====================================================
+set -uo pipefail
 
-clear
+[[ $EUID -eq 0 ]] || { echo "✖ jalankan sebagai root" >&2; exit 1; }
 
-cat > /etc/nginx/conf.d/xray.conf <<'EOF'
-# ============================================================
-  # Nginx internal — dipanggil oleh HAProxy
-  # Port 8001 : HTTP  (dari HAProxy port 80/8080/8880/2080/2082 dan WS di 443)
-  # Port 8002 : HTTPS (dari HAProxy: gRPC h2 di 443, dan jalur cadangan 8443/2083)
-  #
-  # ALUR SSH WebSocket:
-  #   Port 80/443 → HAProxy → Nginx 8001/8002 → ws.py:10015 → Dropbear:109
-  #   SSH TIDAK masuk Xray (config.json) — hanya lewat Nginx → ws.py
-  # ============================================================
+XRAY_CONF=${XRAY_CONF:-/etc/xray/config.json}
+CERT=${CERT:-/etc/xray/xray.crt}
+KEY=${KEY:-/etc/xray/xray.key}
+HAP_CONF=${HAP_CONF:-/etc/haproxy/haproxy.cfg}
+HAP_PEM=${HAP_PEM:-/etc/haproxy/hap.pem}
+NGX_MAIN=${NGX_MAIN:-/etc/nginx/nginx.conf}
+NGX_CONF=${NGX_CONF:-/etc/nginx/conf.d/xray.conf}
+NGX_DEFAULT=${NGX_DEFAULT:-/etc/nginx/sites-enabled/default}
+CRON_FILE=${CRON_FILE:-/etc/cron.d/haproxy-cert}
+BK="${BK_ROOT:-/root}/backup-setup-$(date +%Y%m%d-%H%M%S)"
 
-  server {
-      listen 8001;
-      server_name _;
+# ---------- prasyarat ----------
+for dep in jq haproxy nginx systemctl ss; do
+    command -v "$dep" >/dev/null 2>&1 || { echo "✖ '$dep' tidak ditemukan" >&2; exit 1; }
+done
+if [[ ! -s "$CERT" || ! -s "$KEY" ]]; then
+    echo "✖ $CERT atau $KEY belum ada. Buat sertifikat dulu." >&2
+    exit 1
+fi
+[[ -s "$XRAY_CONF" ]] || { echo "✖ $XRAY_CONF tidak ada" >&2; exit 1; }
 
-      # ================= Shadowsocks WS =================
-      location /ss-ws {
-          proxy_pass http://127.0.0.1:10004;
-          proxy_http_version 1.1;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection "upgrade";
-          proxy_set_header Host $http_host;
-          proxy_read_timeout 1h;
-      }
+# ---------- backup ----------
+mkdir -p "$BK" || exit 1
+backup() {   # $1 = file asli, $2 = nama di folder backup
+    if [[ -e "$1" ]]; then cp -a "$1" "$BK/$2" || exit 1; fi
+}
+backup "$XRAY_CONF"   config.json
+backup "$NGX_CONF"    nginx-xray.conf
+backup "$NGX_DEFAULT" nginx-default
+backup "$HAP_CONF"    haproxy.cfg
+backup "$HAP_PEM"     hap.pem
+backup "$CRON_FILE"   cron-haproxy-cert
+echo "backup: $BK"
 
-      # ================= VMess WS =================
-      location /vmess {
-          proxy_pass http://127.0.0.1:10002;
-          proxy_http_version 1.1;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection "upgrade";
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_read_timeout 300s;
-          proxy_send_timeout 300s;
-      }
+# ---------- fungsi bantu ----------
+restore() {   # $1 = nama backup, $2 = tujuan: kembalikan, atau hapus bila sebelumnya tidak ada
+    if [[ -e "$BK/$1" ]]; then cp -a "$BK/$1" "$2"; else rm -f "$2"; fi
+}
+restore_files() {
+    restore config.json       "$XRAY_CONF"
+    restore nginx-xray.conf   "$NGX_CONF"
+    restore nginx-default     "$NGX_DEFAULT"
+    restore haproxy.cfg       "$HAP_CONF"
+    restore hap.pem           "$HAP_PEM"
+    restore cron-haproxy-cert "$CRON_FILE"
+}
+reload_or_start() {   # reload bila sudah aktif, start bila belum
+    if systemctl is-active --quiet "$1"; then
+        systemctl reload "$1"
+    else
+        systemctl restart "$1"
+    fi
+}
+fail() {   # gagal sebelum service disentuh: cukup kembalikan file
+    echo "✖ $1" >&2
+    restore_files
+    exit 1
+}
+rollback() {   # gagal setelah service diterapkan: kembalikan file lalu muat ulang service
+    echo "⚠ mengembalikan konfigurasi dari $BK" >&2
+    restore_files
+    systemctl restart xray
+    reload_or_start nginx
+    reload_or_start haproxy
+    exit 1
+}
+render() {   # $1 = tujuan, stdin = template; placeholder diganti path asli
+    sed -e "s#__HAP_PEM__#$HAP_PEM#g" -e "s#__CERT__#$CERT#g" -e "s#__KEY__#$KEY#g" > "$1"
+}
 
-      # ================= VLess WS =================
-      location /vless {
-          proxy_pass http://127.0.0.1:10001;
-          proxy_http_version 1.1;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection "upgrade";
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_read_timeout 300s;
-          proxy_send_timeout 300s;
-      }
+# ---------- 1) sertifikat gabungan untuk HAProxy ----------
+echo "→ sertifikat gabungan HAProxy"
+mkdir -p "$(dirname "$HAP_PEM")"
+cat "$CERT" "$KEY" > "$HAP_PEM.new" && chmod 600 "$HAP_PEM.new" && mv -f "$HAP_PEM.new" "$HAP_PEM" \
+    || fail "gagal membuat $HAP_PEM"
 
-      # ================= Trojan WS =================
-      # Pastikan client setting: Security=None, Transport=WS, Path=/trojan-ws
-      location /trojan-ws {
-          proxy_pass http://127.0.0.1:10003;
-          proxy_http_version 1.1;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection "upgrade";
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_read_timeout 300s;
-          proxy_send_timeout 300s;
-      }
+# ---------- 2) haproxy.cfg ----------
+echo "→ konfigurasi HAProxy"
+mkdir -p "$(dirname "$HAP_CONF")"
+render "$HAP_CONF" <<'EOF'
+# =====================================================
+#  HAProxy  ·  IP asli klien sampai ke Xray (PROXY protocol v2)
+# =====================================================
+#  Alur:
+#    80/8080/8880/2080/2082 (tanpa TLS)  banner SSH -> Dropbear | selain itu -> xray_ws_in
+#    443 / 8443 / 2083 (TLS dibuka di HAProxy)
+#        h2 (ALPN)                       -> xray_grpc_in
+#        banner SSH (443)                -> Dropbear
+#        HTTP / WS                       -> xray_ws_in
+#    xray_ws_in   -> 127.0.0.1:10100 (frontend mode http, routing per path)
+#    xray_grpc_in -> 127.0.0.1:10101 (frontend h2c, routing per service)
+#    Setiap backend ke inbound Xray memakai send-proxy-v2, jadi Xray melihat IP klien.
+#    Path yang tidak cocok dengan Xray diteruskan ke Nginx (8001 HTTP, 8002 HTTPS).
+# =====================================================
 
-      # ================= SSH WS (path eksplisit) =================
-      # ws.py listen :10015 → Dropbear:109
-      # Client SSH app set path = /ssh
-      location /ssh {
-          proxy_pass http://127.0.0.1:10015;
-          proxy_http_version 1.1;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection "upgrade";
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_read_timeout 300s;
-          proxy_send_timeout 300s;
-      }
-
-      # ================= Root / : SSH WS fallback + Fake Web =================
-      # Jika ada header "Upgrade: websocket" → SSH (ws.py:10015)
-      # Jika HTTP biasa → static page (stealth / fake web)
-      location / {
-          if ($http_upgrade ~* "websocket") {
-              proxy_pass http://127.0.0.1:10015;
-          }
-          root /var/www/html;
-          index index.html;
-      }
-  }
-
-  server {
-      listen 8002 ssl http2;
-      server_name _;
-
-      ssl_certificate     /etc/xray/xray.crt;
-      ssl_certificate_key /etc/xray/xray.key;
-      ssl_protocols       TLSv1.2 TLSv1.3;
-      ssl_ciphers         HIGH:!aNULL:!MD5;
-      ssl_session_cache   shared:SSL:10m;
-      ssl_session_timeout 10m;
-
-      # ================= Shadowsocks WS =================
-      location /ss-ws {
-          proxy_pass http://127.0.0.1:10004;
-          proxy_http_version 1.1;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection "upgrade";
-          proxy_set_header Host $http_host;
-          proxy_read_timeout 1h;
-      }
-
-      # ================= Shadowsocks gRPC =================
-      location /ss-grpc {
-          grpc_pass grpc://127.0.0.1:10008;
-          grpc_set_header Host $host;
-      }
-
-      # ================= VMess WS + TLS =================
-      location /vmess {
-          proxy_pass http://127.0.0.1:10002;
-          proxy_http_version 1.1;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection "upgrade";
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto https;
-          proxy_read_timeout 300s;
-          proxy_send_timeout 300s;
-      }
-
-      # ================= VLess WS + TLS =================
-      location /vless {
-          proxy_pass http://127.0.0.1:10001;
-          proxy_http_version 1.1;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection "upgrade";
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto https;
-          proxy_read_timeout 300s;
-          proxy_send_timeout 300s;
-      }
-
-      # ================= Trojan WS + TLS =================
-      location /trojan-ws {
-          proxy_pass http://127.0.0.1:10003;
-          proxy_http_version 1.1;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection "upgrade";
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto https;
-          proxy_read_timeout 300s;
-          proxy_send_timeout 300s;
-      }
-
-      # ================= SSH WS + TLS (path eksplisit) =================
-      # ws.py listen :10015 → Dropbear:109
-      location /ssh {
-          proxy_pass http://127.0.0.1:10015;
-          proxy_http_version 1.1;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection "upgrade";
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_read_timeout 300s;
-          proxy_send_timeout 300s;
-      }
-
-      # ================= VLess XHTTP =================
-      location /xhttp {
-          proxy_pass http://127.0.0.1:10009;
-          proxy_http_version 1.1;
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header Connection "";
-          proxy_buffering off;
-          proxy_request_buffering off;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto https;
-      }
-
-      # ================= VLess gRPC =================
-      location /vless-grpc {
-          grpc_pass grpc://127.0.0.1:10005;
-          grpc_set_header Host $host;
-          grpc_set_header X-Real-IP $remote_addr;
-      }
-
-      # ================= VMess gRPC =================
-      location /vmess-grpc {
-          grpc_pass grpc://127.0.0.1:10006;
-          grpc_set_header Host $host;
-          grpc_set_header X-Real-IP $remote_addr;
-      }
-
-      # ================= Trojan gRPC =================
-      location /trojan-grpc {
-          grpc_pass grpc://127.0.0.1:10007;
-          grpc_set_header Host $host;
-          grpc_set_header X-Real-IP $remote_addr;
-      }
-
-      # ================= Root / : SSH WS TLS fallback + Fake Web =================
-      location / {
-          if ($http_upgrade ~* "websocket") {
-              proxy_pass http://127.0.0.1:10015;
-          }
-          root /var/www/html;
-          index index.html;
-      }
-  }
-EOF
-
-cat > /etc/haproxy/haproxy.cfg <<'EOF'
-# ===== HAProxy: TLS dibuka di HAProxy, lalu dipisah menurut isi koneksi =====
 global
     daemon
     tune.ssl.default-dh-param 2048
@@ -241,7 +131,6 @@ defaults
     timeout tunnel 1h
 
 # ---- Port non-TLS: 80, 8080, 8880, 2080, 2082 ----
-# Banner SSH -> Dropbear (SSH tanpa payload), HTTP -> Nginx WS
 frontend http_ws
     bind *:80
     bind *:8080
@@ -255,12 +144,11 @@ frontend http_ws
     tcp-request content accept if is_ssh
     tcp-request content accept if is_http
     use_backend dropbear_backend if is_ssh
-    default_backend nginx_h1
+    default_backend xray_ws_in
 
 # ---- Port 443: TLS dibuka di sini, SNI/bug host bebas ----
-# ALPN h2 -> gRPC, banner SSH -> Dropbear, HTTP -> WS, selain itu -> Dropbear
 frontend tls_443
-    bind *:443 ssl crt /etc/haproxy/hap.pem alpn h2,http/1.1
+    bind *:443 ssl crt __HAP_PEM__ alpn h2,http/1.1
     mode tcp
     tcp-request inspect-delay 1s
     acl is_h2   ssl_fc_alpn -i h2
@@ -269,53 +157,264 @@ frontend tls_443
     tcp-request content accept if is_h2
     tcp-request content accept if is_ssh
     tcp-request content accept if is_http
-    use_backend nginx_h2         if is_h2
+    use_backend xray_grpc_in     if is_h2
     use_backend dropbear_backend if is_ssh
-    use_backend nginx_h1         if is_http
+    use_backend xray_ws_in       if is_http
     default_backend dropbear_backend
 
-# ---- Port 8443 & 2083: TLS diteruskan apa adanya ke Nginx (jalur cadangan Xray) ----
+# ---- Port 8443 & 2083: TLS dibuka di sini (sebelumnya diteruskan ke Nginx) ----
 frontend https_xray
-    bind *:8443
-    bind *:2083
+    bind *:8443 ssl crt __HAP_PEM__ alpn h2,http/1.1
+    bind *:2083 ssl crt __HAP_PEM__ alpn h2,http/1.1
     mode tcp
-    default_backend nginx_https
+    tcp-request inspect-delay 1s
+    acl is_h2 ssl_fc_alpn -i h2
+    tcp-request content accept if { ssl_fc }
+    use_backend xray_grpc_in if is_h2
+    default_backend xray_ws_in
 
-backend nginx_h1
+# ---- Jalur TCP ke frontend internal (membawa IP klien lewat PROXY v2) ----
+backend xray_ws_in
+    mode tcp
+    server xray_ws_in 127.0.0.1:10100 send-proxy-v2
+
+backend xray_grpc_in
+    mode tcp
+    server xray_grpc_in 127.0.0.1:10101 send-proxy-v2
+
+# ---- Frontend internal WS / HTTP: routing per path ----
+frontend xray_ws
+    bind 127.0.0.1:10100 accept-proxy
+    mode http
+    timeout http-request 10s
+    acl p_vmess  path_beg /vmess
+    acl p_vless  path_beg /vless
+    acl p_trojan path_beg /trojan-ws
+    acl p_ss     path_beg /ss-ws
+    use_backend x_vmess_ws  if p_vmess
+    use_backend x_vless_ws  if p_vless
+    use_backend x_trojan_ws if p_trojan
+    use_backend x_ss_ws     if p_ss
+    default_backend nginx_h1_http
+
+# ---- Frontend internal gRPC (h2c): routing per service ----
+frontend xray_grpc
+    bind 127.0.0.1:10101 accept-proxy proto h2
+    mode http
+    timeout http-request 10s
+    acl g_vmess  path_beg /vmess-grpc
+    acl g_vless  path_beg /vless-grpc
+    acl g_trojan path_beg /trojan-grpc
+    acl g_ss     path_beg /ss-grpc
+    use_backend x_vmess_grpc  if g_vmess
+    use_backend x_vless_grpc  if g_vless
+    use_backend x_trojan_grpc if g_trojan
+    use_backend x_ss_grpc     if g_ss
+    default_backend nginx_h2_http
+
+# ---- Backend ke inbound Xray (PROXY v2; http-reuse never agar satu PROXY header = satu klien) ----
+backend x_vmess_ws
+    mode http
+    http-reuse never
+    server vmess_ws 127.0.0.1:10002 send-proxy-v2
+
+backend x_vless_ws
+    mode http
+    http-reuse never
+    server vless_ws 127.0.0.1:10001 send-proxy-v2
+
+backend x_trojan_ws
+    mode http
+    http-reuse never
+    server trojan_ws 127.0.0.1:10003 send-proxy-v2
+
+backend x_ss_ws
+    mode http
+    http-reuse never
+    server ss_ws 127.0.0.1:10004 send-proxy-v2
+
+backend x_vless_grpc
+    mode http
+    http-reuse never
+    server vless_grpc 127.0.0.1:10005 proto h2 send-proxy-v2
+
+backend x_vmess_grpc
+    mode http
+    http-reuse never
+    server vmess_grpc 127.0.0.1:10006 proto h2 send-proxy-v2
+
+backend x_trojan_grpc
+    mode http
+    http-reuse never
+    server trojan_grpc 127.0.0.1:10007 proto h2 send-proxy-v2
+
+backend x_ss_grpc
+    mode http
+    http-reuse never
+    server ss_grpc 127.0.0.1:10008 proto h2 send-proxy-v2
+
+# ---- Nginx: path non-Xray (ws.py SSH WS, web biasa) ----
+backend nginx_h1_http
+    mode http
     server nginx_h1 127.0.0.1:8001
 
-backend nginx_h2
+backend nginx_h2_http
+    mode http
     server nginx_h2 127.0.0.1:8002 ssl verify none alpn h2
 
-backend nginx_https
-    server nginx_https 127.0.0.1:8002
-
+# ---- SSH: Dropbear ----
 backend dropbear_backend
     server dropbear 127.0.0.1:109
 EOF
-
-# ---- Sertifikat gabungan untuk HAProxy (TLS dibuka di HAProxy) ----
-if [ ! -s /etc/xray/xray.crt ] || [ ! -s /etc/xray/xray.key ]; then
-    echo "ERROR: /etc/xray/xray.crt atau xray.key belum ada. Buat sertifikat dulu."
-    exit 1
+if ! out=$(haproxy -c -f "$HAP_CONF" 2>&1); then
+    echo "$out" | grep -E 'ALERT|error' | tail -5 >&2
+    fail "konfigurasi HAProxy tidak valid"
 fi
-cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/hap.pem
-chmod 600 /etc/haproxy/hap.pem
 
-# Perbarui hap.pem otomatis tiap hari supaya ikut sertifikat yang diperpanjang
-cat > /etc/cron.d/haproxy-cert <<'EOF'
-0 3 * * * root cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/hap.pem && chmod 600 /etc/haproxy/hap.pem && systemctl reload haproxy
+# ---------- 3) nginx: hanya SSH WS dan web; jalur Xray tidak lewat nginx lagi ----------
+echo "→ konfigurasi Nginx"
+rm -f "$NGX_DEFAULT"   # default site Ubuntu ikut listen :80 dan bentrok dengan HAProxy
+mkdir -p "$(dirname "$NGX_CONF")"
+render "$NGX_CONF" <<'EOF'
+# ============================================================
+#  Nginx internal, dipanggil HAProxy
+#  8001 : HTTP   <- HAProxy: path non-Xray (SSH WS, web biasa)
+#  8002 : HTTPS  <- HAProxy: h2 non-gRPC dan fallback
+#  Jalur Xray (WS & gRPC) TIDAK lewat Nginx: HAProxy mengirimnya langsung
+#  ke inbound Xray dengan PROXY protocol agar IP klien terbaca.
+#  SSH WS: 80/443 -> HAProxy -> Nginx -> ws.py:10015 -> Dropbear:109
+# ============================================================
+
+# Header Connection untuk proxy WebSocket
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 8001;
+    server_name _;
+
+    # SSH WebSocket (path eksplisit, dipakai client SSH app)
+    location /ssh {
+        proxy_pass http://127.0.0.1:10015;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+
+    # Root: SSH WebSocket bila ada "Upgrade: websocket", selain itu halaman web biasa
+    location / {
+        if ($http_upgrade ~* "websocket") {
+            proxy_pass http://127.0.0.1:10015;
+        }
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        root /var/www/html;
+        index index.html;
+    }
+}
+
+server {
+    listen 8002 ssl http2;
+    server_name _;
+
+    ssl_certificate     __CERT__;
+    ssl_certificate_key __KEY__;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+    location /ssh {
+        proxy_pass http://127.0.0.1:10015;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+
+    location / {
+        if ($http_upgrade ~* "websocket") {
+            proxy_pass http://127.0.0.1:10015;
+        }
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        root /var/www/html;
+        index index.html;
+    }
+}
+EOF
+if ! out=$(nginx -t -c "$NGX_MAIN" 2>&1); then
+    echo "$out" | tail -5 >&2
+    fail "konfigurasi Nginx tidak valid"
+fi
+if nginx -T -c "$NGX_MAIN" 2>/dev/null \
+    | grep -Eq '^[[:space:]]*listen[[:space:]]+(\[::\]:)?(80|443)[[:space:];]'; then
+    fail "masih ada server Nginx yang listen di port 80/443 (bentrok dengan HAProxy). Cek: nginx -T"
+fi
+
+# ---------- 4) Xray: tambahkan acceptProxyProtocol di setiap inbound ber-streamSettings ----------
+echo "→ inbound Xray: acceptProxyProtocol"
+if ! grep -q '"acceptProxyProtocol"' "$XRAY_CONF"; then
+    sed -i 's/"streamSettings": {/"streamSettings": {\n        "sockopt": { "acceptProxyProtocol": true },/' "$XRAY_CONF"
+fi
+# Baris '#' dibuang dulu: config memakainya sebagai penanda akun
+if ! sed '/^[[:space:]]*#/d' "$XRAY_CONF" | jq -e '
+        [.inbounds[] | select(.streamSettings != null)
+                     | (.streamSettings.sockopt.acceptProxyProtocol == true)]
+        | (length > 0 and all)' >/dev/null 2>&1; then
+    fail "config Xray tidak valid, atau acceptProxyProtocol belum ada di semua inbound (cek manual)"
+fi
+echo "  inbound dengan PROXY protocol: $(grep -c '"acceptProxyProtocol": true' "$XRAY_CONF")"
+
+# ---------- 5) sertifikat diperbarui tiap hari (atomik, lalu reload haproxy) ----------
+echo "→ jadwal pembaruan sertifikat HAProxy (tiap hari 03:00)"
+mkdir -p "$(dirname "$CRON_FILE")"
+cat > "$CRON_FILE" <<EOF
+0 3 * * * root cat $CERT $KEY > $HAP_PEM.new && chmod 600 $HAP_PEM.new && mv -f $HAP_PEM.new $HAP_PEM && systemctl reload haproxy
 EOF
 
-# Stunnel tidak dipakai lagi (HAProxy yang membuka TLS di 443)
-systemctl stop stunnel4 2>/dev/null
-systemctl disable stunnel4 2>/dev/null
+# ---------- 6) terapkan: xray dulu (harus siap menerima PROXY), lalu nginx, lalu haproxy ----------
+echo "→ menerapkan: xray, nginx, haproxy"
+systemctl restart xray || { echo "✖ xray gagal restart" >&2; rollback; }
+sleep 2
+systemctl is-active --quiet xray || { echo "✖ xray tidak aktif setelah restart" >&2; rollback; }
+reload_or_start nginx   || { echo "✖ nginx gagal dimuat ulang" >&2; rollback; }
+reload_or_start haproxy || { echo "✖ haproxy gagal dimuat ulang" >&2; rollback; }
+sleep 1
 
-# Cek config sebelum restart
-nginx -t || { echo "ERROR: config nginx salah"; exit 1; }
-haproxy -c -f /etc/haproxy/haproxy.cfg || { echo "ERROR: config haproxy salah"; exit 1; }
+# stunnel tidak dipakai lagi: HAProxy yang membuka TLS di 443
+systemctl disable --now stunnel4 >/dev/null 2>&1 || true
 
-systemctl daemon-reload
-systemctl restart xray
-systemctl restart nginx
-systemctl restart haproxy
+# ---------- 7) verifikasi port ----------
+echo "→ cek port"
+for p in 80 443 8443 2083 8001 8002 10015 109 10100 10101; do
+    if ss -ltnH | awk '{print $4}' | grep -qE "[:.]$p\$"; then
+        echo "  ✔ :$p"
+    else
+        echo "  ✖ :$p tidak listen (ws.py atau dropbear mungkin belum jalan)"
+    fi
+done
+
+echo ""
+echo "✔ selesai. Backup: $BK"
+echo "  Tes satu akun (WS dan gRPC), lalu jalankan: vmess-monitor"
+echo "  IP yang muncul harus IP klien, bukan 127.0.0.1."
