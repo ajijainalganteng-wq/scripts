@@ -1623,15 +1623,8 @@ rm -rf /root/*.log
 }
 
 # ══════════════════════════════════════════════
-#              FIX CONFIGS
+#              INSTAL UDP
 # ══════════════════════════════════════════════
-function FIX_CONFIGS() {
-clear
-curl -fsSL -o backend.sh https://raw.githubusercontent.com/ajijainalganteng-wq/scripts/main/configure/backend.sh
-bash backend.sh
-}
-
-
 function UDEPE() {
 clear
 curl -fsSL -o install.sh https://raw.githubusercontent.com/ajijainalganteng-wq/scripts/main/udp/install.sh
