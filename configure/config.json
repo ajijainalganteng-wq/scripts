@@ -29,6 +29,7 @@
        },
        "streamSettings":{
          "network": "ws",
+           "sockopt": {"acceptProxyProtocol": true},
             "wsSettings": {
                 "path": "/vless"
           }
@@ -49,6 +50,7 @@
        },
        "streamSettings":{
          "network": "ws",
+           "sockopt": {"acceptProxyProtocol": true},
             "wsSettings": {
                 "path": "/vmess"
           }
@@ -59,7 +61,7 @@
       "port": "10003",
       "protocol": "trojan",
       "settings": {
-          "decryption":"none",		
+          "decryption":"none",
            "clients": [
               {
                  "password": "${uuid}"
@@ -70,6 +72,7 @@
        },
        "streamSettings":{
            "network": "ws",
+           "sockopt": {"acceptProxyProtocol": true},
            "wsSettings": {
                "path": "/trojan-ws"
             }
@@ -91,11 +94,12 @@
        },
        "streamSettings":{
           "network": "ws",
+           "sockopt": {"acceptProxyProtocol": true},
              "wsSettings": {
                "path": "/ss-ws"
            }
         }
-     },	
+     },
       {
         "listen": "127.0.0.1",
      "port": "10005",
@@ -176,7 +180,7 @@
            "serviceName": "ss-grpc"
           }
        }
-    }	
+    }
   ],
   "outbounds": [
     {
