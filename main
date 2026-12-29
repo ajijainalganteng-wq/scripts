@@ -1541,7 +1541,6 @@ function RESTART_SERVICE() {
         nginx
         xray
         stunnel4
-        haproxy
         openvpn
         dropbear
         ssh
@@ -1553,6 +1552,7 @@ function RESTART_SERVICE() {
         zivpn
         udp-custom
         udp-mini-1
+        haproxy
     )
 
     # =========================
