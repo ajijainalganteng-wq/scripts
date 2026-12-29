@@ -181,7 +181,7 @@
   "outbounds": [
     {
       "protocol": "freedom",
-      "settings": {}
+      "settings": {"domainStrategy": "UseIPv4"}
     },
     {
       "protocol": "blackhole",
@@ -238,7 +238,8 @@
     "levels": {
       "0": {
         "statsUserDownlink": true,
-        "statsUserUplink": true
+        "statsUserUplink": true,
+        "statsUserOnline": true
       }
     },
     "system": {
