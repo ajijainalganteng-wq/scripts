@@ -29,7 +29,6 @@
        },
        "streamSettings":{
          "network": "ws",
-           "sockopt": {"acceptProxyProtocol": true},
             "wsSettings": {
                 "path": "/vless"
           }
@@ -50,7 +49,6 @@
        },
        "streamSettings":{
          "network": "ws",
-           "sockopt": {"acceptProxyProtocol": true},
             "wsSettings": {
                 "path": "/vmess"
           }
@@ -72,7 +70,6 @@
        },
        "streamSettings":{
            "network": "ws",
-           "sockopt": {"acceptProxyProtocol": true},
            "wsSettings": {
                "path": "/trojan-ws"
             }
@@ -94,7 +91,6 @@
        },
        "streamSettings":{
           "network": "ws",
-           "sockopt": {"acceptProxyProtocol": true},
              "wsSettings": {
                "path": "/ss-ws"
            }
