@@ -4,9 +4,7 @@
     "error": "/var/log/xray/error.log",
     "loglevel": "info"
   },
-
   "inbounds": [
-
     {
       "tag": "vless-ws",
       "listen": "127.0.0.1",
@@ -143,14 +141,13 @@
     {
       "tag": "api",
       "listen": "127.0.0.1",
-      "port": 10085,
+      "port": 10000,
       "protocol": "dokodemo-door",
       "settings": {
         "address": "127.0.0.1"
       }
     }
   ],
-
   "outbounds": [
     {
       "protocol": "freedom"
