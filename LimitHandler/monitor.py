@@ -76,11 +76,11 @@ def update_usage():
         for item in stats_data.get("stat", []):
             name = item.get("name", "")
             value = item.get("value", 0)
-
             parts = name.split(">>>")
-            if len(parts) == 5 and parts[0] == "user" and parts[2] == "traffic":
+
+            if len(parts) == 4 and parts[0] == "user" and parts[2] == "traffic":
                 user = parts[1]
-                direction = parts[4]
+                direction = parts[3]
 
                 if direction in ("uplink", "downlink"):
                     traffic.setdefault(user, {"uplink": 0, "downlink": 0})
@@ -124,11 +124,11 @@ def update_usage():
             for user in users:
                 data = traffic.get(user, {})
                 total = data.get("uplink", 0) + data.get("downlink", 0)
-
                 (used_dir / user).write_text(str(total))
 
         except Exception as e:
             print(f"[ERROR] Update quota {proto}: {e}")
+
 # ================= SSH DETECTION =================
 def get_ssh_ips(user):
     ips = set()
