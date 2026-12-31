@@ -65,7 +65,7 @@ def send(title, user, service, info="", ips=None):
 def update_usage():
     try:
         stats = subprocess.check_output(
-            ["xray","api","statsquery","--server=127.0.0.1:10085"],
+            ["xray","api","statsquery","--server=127.0.0.1:10000"],
             stderr=subprocess.DEVNULL
         ).decode()
     except:
