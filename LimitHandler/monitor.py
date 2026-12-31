@@ -8,7 +8,7 @@ SERVICES = {
     "vmess": "/etc/lunatic/vmess",
     "vless": "/etc/lunatic/vless",
     "trojan": "/etc/lunatic/trojan",
-    "ssh": "/etc/lunatic/ssh"
+    "ssh": "/etc/lunatic/limit/ssh"
 }
 
 XRAY_LOG = "/var/log/xray/access.log"
