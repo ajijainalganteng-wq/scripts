@@ -15,7 +15,7 @@ XRAY_LOG = "/var/log/xray/access.log"
 XRAY_CONFIG = "/etc/xray/config.json"
 TELEGRAM = "/etc/lunatic/telegram.json"
 
-CHECK_INTERVAL = 3
+CHECK_INTERVAL = 60
 
 # ================= UTIL =================
 def run(cmd):
