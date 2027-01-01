@@ -1,3 +1,128 @@
+#!/usr/bin/env python3
+"""
+Auto Trial Cleaner (dijalankan tiap menit oleh triall.timer)
+Menghapus akun trial yang expired / multi login.
+
+Memakai fungsi bersama dari monitor.py (harus berada di folder yang sama: /usr/bin).
+"""
+import os, sys, json, time, html, re
+from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import monitor as M
+except ImportError as e:
+    print(f"monitor.py tidak ditemukan/rusak: {e}", file=sys.stderr)
+    sys.exit(1)
+
+FILES = {
+    "zivpn": "/etc/lunatic/triall/ziv-triall.json",
+    "vmess": "/etc/lunatic/triall/vme-triall.json",
+    "vless": "/etc/lunatic/triall/vle-triall.json",
+    "trojan": "/etc/lunatic/triall/tro-triall.json",
+    "ssh": "/etc/lunatic/triall/ssh-triall.json",
+}
+
+# Registri trial SSH dari BOT: baris '#trial# ssh <user> <ip> <YYYY-MM-DD HH:MM>'
+TXT_FILES = {
+    "ssh": "/etc/lunatic/triall/triall.db",
+}
+TRIAL_TXT_RE = re.compile(r"^#trial#\s+ssh\s+(\S+)\s+(\S+)\s+(.+?)\s*$")
+TRIAL_FILE_CLEAN = [
+    "/etc/lunatic/triall/ip/{u}",
+    "/etc/lunatic/triall/detail/{u}.txt",
+    "/var/www/html/ssh-{u}.txt",
+]
+
+ZIV_DB = "/etc/zivpn/users.db"
+ZIV_CFG = "/etc/zivpn/config.json"
+
+DATE_FORMATS = (
+    "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+    "%d %b %Y %H:%M:%S", "%d %b %Y %H:%M", "%d %b %Y",
+    "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%d-%m-%Y",
+    "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", "%Y/%m/%d",
+)
+
+
+# ===============================
+# BASIC
+# ===============================
+def now():
+    return int(time.time())
+
+
+def parse(t):
+    """Ubah teks/angka tanggal menjadi epoch. 0 = tidak bisa dibaca."""
+    if isinstance(t, (int, float)):
+        v = float(t)
+    else:
+        t = str(t or "").strip()
+        if not t:
+            return 0
+        if t.replace(".", "", 1).isdigit():
+            v = float(t)
+        else:
+            for fmt in DATE_FORMATS:
+                try:
+                    return int(datetime.strptime(t, fmt).timestamp())
+                except ValueError:
+                    continue
+            return 0
+    return int(v / 1000) if v > 1e11 else int(v)      # milidetik -> detik
+
+
+def load_list(path):
+    """[] jika file belum ada, None jika ada tapi tidak bisa dibaca (JANGAN ditimpa)."""
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, list) else None
+
+
+# ===============================
+# CLEANERS
+# ===============================
+def clean_zivpn(user):
+    """Return True jika berhasil (atau user memang tidak ada)."""
+    try:
+        if os.path.exists(ZIV_DB):
+            with open(ZIV_DB) as f:
+                lines = f.readlines()
+            keep = [l for l in lines if not l.startswith(user + ":")]
+            if len(keep) != len(lines):
+                M.atomic_write(ZIV_DB, "".join(keep))
+
+        if os.path.exists(ZIV_CFG):
+            with open(ZIV_CFG) as f:
+                data = json.load(f)
+            auth = data.get("auth", {}) if isinstance(data, dict) else {}
+            if isinstance(auth.get("config"), list) and user in auth["config"]:
+                auth["config"] = [x for x in auth["config"] if x != user]
+                M.atomic_write(ZIV_CFG, json.dumps(data, indent=2))
+        return True
+    except (OSError, ValueError) as e:
+        M.log(f"zivpn: gagal hapus {user}: {e}")
+        return False
+
+
+def remove_user(proto, user):
+    """Return (ok, xray_berubah, zivpn_berubah)."""
+    if proto == "zivpn":
+        return clean_zivpn(user), False, True
+    ok, xray_changed = M.delete_user(user, proto)
+    if ok:
+        M.cleanup_files(proto, user)
+    return ok, xray_changed, False
+
+
+# ===============================
+# MAIN
+# ===============================
 def load_txt(path):
     """[(baris_mentah, info|None)] ; info = dict username/limit_ip/expired. None jika tak terbaca."""
     if not os.path.exists(path):
