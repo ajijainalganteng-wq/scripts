@@ -4,7 +4,26 @@
     "error": "/var/log/xray/error.log",
     "loglevel": "warning"
   },
-  "inbounds": [
+  "api": {
+    "services": [
+      "HandlerService",
+      "LoggerService",
+      "StatsService"
+     ],
+    "tag": "api"
+    },
+    "stats": {},
+    "policy": {
+    "levels": {
+      "0": {
+        "handshake": 2,
+        "connIdle": 128,
+        "statsUserUplink": true,
+        "statsUserDownlink": true
+        }
+       }
+      },
+     "inbounds": [
       {
       "listen": "127.0.0.1",
       "port": 10000,
