@@ -47,7 +47,10 @@
       "settings": {
         "decryption": "none",
         "clients": [
+          {
+            "id": "9e6e34d0-3002-49a6-ae4a-48e1a1035041"
 #vless
+          }
         ]
       },
       "streamSettings": {
@@ -66,7 +69,11 @@
       "protocol": "vmess",
       "settings": {
         "clients": [
+          {
+            "id": "7b9f32ed-dea6-47f9-8a99-1fbb5941fcce",
+            "alterId": 0
 #vmess
+          }
         ]
       },
       "streamSettings": {
@@ -85,14 +92,17 @@
       "protocol": "trojan",
       "settings": {
         "clients": [
+          {
+            "password": "a718d0d784bd19ee53f6f7387c1f911d"
 #trojanws
+          }
         ],
         "udp": true
       },
       "streamSettings": {
         "network": "ws",
         "wsSettings": {
-          "path": "/trojan"
+          "path": "/trojan-ws"
         },
         "sockopt": {
           "trustedXForwardedFor": ["X-Forwarded-For"]
@@ -105,7 +115,11 @@
       "protocol": "shadowsocks",
       "settings": {
         "clients": [
+          {
+            "method": "aes-128-gcm",
+            "password": "35245fa2a3a4eb3f50d5c524d15b7404"
 #ssws
+          }
         ],
         "network": "tcp,udp"
       },
@@ -126,7 +140,10 @@
       "settings": {
         "decryption": "none",
         "clients": [
+          {
+            "id": "ed4fad90-0242-4126-89a4-ac73d92690dd"
 #vlessgrpc
+          }
         ]
       },
       "streamSettings": {
@@ -142,7 +159,11 @@
       "protocol": "vmess",
       "settings": {
         "clients": [
+          {
+            "id": "3fc45911-1272-4262-b367-da7cd1afc891",
+            "alterId": 0
 #vmessgrpc
+          }
         ]
       },
       "streamSettings": {
@@ -158,7 +179,10 @@
       "protocol": "trojan",
       "settings": {
         "clients": [
+          {
+            "password": "e4591c4f944416d08aa0aed3a33a3609"
 #trojangrpc
+          }
         ]
       },
       "streamSettings": {
@@ -174,7 +198,11 @@
       "protocol": "shadowsocks",
       "settings": {
         "clients": [
+          {
+            "method": "aes-128-gcm",
+            "password": "9fb200dd749f6b2e20c51a95b7746e96"
 #ssgrpc
+          }
         ],
         "network": "tcp,udp"
       },
