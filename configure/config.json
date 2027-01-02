@@ -102,7 +102,7 @@
       "streamSettings": {
         "network": "ws",
         "wsSettings": {
-          "path": "/trojan-ws"
+          "path": "/trojan"
         },
         "sockopt": {
           "trustedXForwardedFor": ["X-Forwarded-For"]
